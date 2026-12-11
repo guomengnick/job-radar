@@ -13,7 +13,13 @@
 //
 // - collect: read the job cards of the 104 list page the user has open (a
 //   配對信's 更多 list or a search result) and post them (POST /collect);
-//   the reply holds the ones the radar has not met, for the popup to open.
+//   the reply holds the ones the radar has not handled, for the popup to
+//   open.
+// - rounds: open the collected jobs ROUND_SIZE at a time; when a round's
+//   tabs have loaded, send them as one batch (POST /batch), report them
+//   done (POST /collect/done) and close them; the next round starts
+//   ROUND_GAP_MINUTES later on a Chrome alarm, so one click works through
+//   a list of hundreds. It stops at 104's block page.
 // - applied: done.js saw 104's 應徵成功 page; the application is recorded
 //   (POST /applied) for the weekly report.
 // - morning: at the time set on the options page (09:00 by default) a
@@ -83,6 +89,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     case "collect":
       collectTab(msg.tabId).then(sendResponse, (err) => sendResponse({ error: err.message }));
+      return true;
+    case "rounds":
+      startRounds(msg.urls, msg.skipped).then(sendResponse, (err) => sendResponse({ error: err.message }));
+      return true;
+    case "rounds-stop":
+      stopRounds("你按了停止").then(sendResponse, (err) => sendResponse({ error: err.message }));
       return true;
     case "batch":
       sendBatch().then(sendResponse, (err) => sendResponse({ error: err.message }));
@@ -186,6 +198,143 @@ function readCards() {
   return [...byCode.values()];
 }
 
+// Rounds. The user's choice (2026-12-11): 20 to 30 jobs at a time, five
+// minutes apart, all from one click. popup.js shows the same numbers.
+const ROUND_SIZE = 25;
+const ROUND_GAP_MINUTES = 5;
+const ROUNDS = "rounds"; // the alarm, and the key of the state in storage
+// How long a round's tabs may take to load after the last one opened; a
+// tab still loading then is sent with no text, as the batch button does.
+const LOAD_WAIT_MS = 60000;
+// 104's own block page (「為了保護您的帳號安全，這次的瀏覽先暫停囉…104 不支援以
+// 自動化工具使用網站」, seen 2026-12-10) and Cloudflare's challenge pages.
+const BLOCKED = /這次的瀏覽先暫停|不支援以自動化工具|Just a moment|Attention Required/;
+const jobCodeOf = (url) => (url.match(/^https:\/\/www\.104\.com\.tw\/job\/([0-9a-z]+)/) || [])[1];
+
+let rounding = false;
+
+// The state lives in storage, not in this worker, which Chrome stops when
+// idle: { queue: the URLs not yet sent, total, done, rounds, next }.
+async function roundsState() {
+  const { [ROUNDS]: state } = await chrome.storage.local.get(ROUNDS);
+  return state;
+}
+
+// startRounds reports the jobs the user left unticked as done (passed
+// over), saves the queue and starts the first round without waiting for it.
+async function startRounds(urls, skipped) {
+  const queue = (urls || []).filter((u) => jobCodeOf(u));
+  if (await roundsState()) throw new Error("上一次的分輪開啟還沒結束，要重來請先按停止");
+  if (queue.length === 0) throw new Error("沒有要開的職缺");
+  const passed = (skipped || []).filter((c) => /^[0-9a-z]{1,20}$/.test(c));
+  if (passed.length > 0) {
+    await call("/collect/done", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ codes: passed }),
+    });
+  }
+  const state = { queue, total: queue.length, done: 0, rounds: Math.ceil(queue.length / ROUND_SIZE), next: null };
+  await chrome.storage.local.set({ [ROUNDS]: state });
+  runRound();
+  return { rounds: state.rounds, total: state.total };
+}
+
+// runRound opens the next ROUND_SIZE jobs in a window of their own, which
+// does not take the focus, waits for them to load and reads them. At
+// 104's block page it stops and leaves the window open. Otherwise it sends
+// the pages as one batch, reports them done, closes the window and sets
+// the alarm for the next round. A job is reported done only after its
+// page was sent: whatever an error or a stop leaves in the queue is still
+// waiting on the server, and the next collection lists it again.
+async function runRound() {
+  if (rounding) return;
+  rounding = true;
+  try {
+    const state = await roundsState();
+    if (!state || state.queue.length === 0) return;
+    const urls = state.queue.slice(0, ROUND_SIZE);
+    await chrome.storage.local.set({ [ROUNDS]: { ...state, next: null } });
+    await chrome.action.setBadgeBackgroundColor({ color: "#1565c0" });
+    await chrome.action.setBadgeText({ text: String(state.queue.length) });
+    const win = await chrome.windows.create({ url: urls[0], focused: false });
+    const tabIds = [win.tabs[0].id];
+    for (let i = 1; i < urls.length; i++) {
+      await new Promise((r) => setTimeout(r, openGap()));
+      if (!(await roundsState())) return; // stopped: leave what is open
+      const tab = await chrome.tabs.create({ windowId: win.id, url: urls[i], active: false });
+      tabIds.push(tab.id);
+      await chrome.action.setBadgeText({ text: String(state.queue.length - i) });
+    }
+    const pages = await readTabs(await waitLoaded(tabIds));
+    if (pages.some((p) => BLOCKED.test(p.title + "\n" + p.text.slice(0, 3000)))) {
+      await stopRounds("104 出現「這次的瀏覽先暫停」的頁面，這一輪的分頁留著給你看");
+      return;
+    }
+    if (!(await roundsState())) return;
+    const sent = await postPages(pages);
+    await call("/collect/done", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ codes: urls.map(jobCodeOf) }),
+    });
+    await chrome.windows.remove(win.id).catch(() => {});
+    const now = await roundsState();
+    if (!now) return; // stopped while this round was being sent
+    const left = now.queue.slice(urls.length);
+    if (left.length === 0) {
+      await chrome.storage.local.remove(ROUNDS);
+      await chrome.action.setBadgeText({ text: "" });
+      await notifyRounds(`📡 ${now.total} 個職缺都送評分了`, `分 ${now.rounds} 輪送出，總表會一輪一則傳到 Telegram。最後一輪：送 AI ${sent.submitted}、規則排除 ${sent.excluded}、略過 ${sent.skipped}。`);
+      return;
+    }
+    const next = new Date(Date.now() + ROUND_GAP_MINUTES * 60000);
+    await chrome.storage.local.set({ [ROUNDS]: { ...now, queue: left, done: now.done + urls.length, next: next.toISOString() } });
+    await chrome.action.setBadgeText({ text: String(left.length) });
+    await chrome.alarms.create(ROUNDS, { when: next.getTime() });
+  } catch (err) {
+    console.error("分輪開啟失敗", err);
+    await stopRounds("出錯了：" + err.message);
+  } finally {
+    rounding = false;
+  }
+}
+
+// waitLoaded waits until every tab has loaded or LOAD_WAIT_MS has passed,
+// and returns the tabs still open. Each tabs call keeps this worker alive.
+async function waitLoaded(tabIds) {
+  const until = Date.now() + LOAD_WAIT_MS;
+  for (;;) {
+    const tabs = (await Promise.all(tabIds.map((id) => chrome.tabs.get(id).catch(() => null)))).filter(Boolean);
+    if (tabs.every((t) => t.status === "complete") || Date.now() > until) return tabs;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+}
+
+// stopRounds ends the rounds: the alarm, the saved queue and the badge.
+// Open tabs stay open.
+async function stopRounds(reason) {
+  const state = await roundsState();
+  await chrome.alarms.clear(ROUNDS);
+  await chrome.storage.local.remove(ROUNDS);
+  await chrome.action.setBadgeText({ text: "" });
+  if (!state) return { stopped: false };
+  await notifyRounds("📡 分輪開啟已停止", `${reason}。還沒送的 ${state.queue.length} 個，下次在同一頁按「收這頁的職缺」會再列出來。`);
+  return { stopped: true, left: state.queue.length };
+}
+
+async function notifyRounds(title, message) {
+  await chrome.notifications.create(ROUNDS + "-" + Date.now(), { type: "basic", iconUrl: "icon128.png", title, message });
+}
+
+// After Chrome restarts, Chrome may have dropped the alarm: a saved queue
+// gets one a minute later. A round cut off by the restart runs again whole.
+async function resumeRounds() {
+  if ((await roundsState()) && !(await chrome.alarms.get(ROUNDS))) {
+    await chrome.alarms.create(ROUNDS, { delayInMinutes: 1 });
+  }
+}
+
 // reportApplied tells the radar about an application 104 confirmed.
 async function reportApplied({ code, title, company }) {
   if (!/^[0-9a-z]{1,20}$/.test(code || "")) throw new Error("not a 104 job");
@@ -225,10 +374,9 @@ async function openJobs(urls) {
 
 let sending = false;
 
-// sendBatch reads every open 104 job tab and posts the pages. A tab that is
-// still loading or was unloaded by Chrome is sent with no text, so the
-// summary lists it instead of dropping it. Pages are split into requests of
-// at most BATCH_BYTES; each request is its own batch.
+// sendBatch reads every open 104 job tab and posts the pages. Pages are
+// split into requests of at most BATCH_BYTES; each request is its own
+// batch.
 async function sendBatch() {
   if (sending) throw new Error("上一批還在送");
   sending = true;
@@ -237,29 +385,7 @@ async function sendBatch() {
   try {
     const tabs = await chrome.tabs.query({ url: JOB_TABS });
     if (tabs.length === 0) throw new Error("沒有開著的 104 或 LinkedIn 職缺頁");
-    const pages = [];
-    for (const tab of tabs) {
-      let page = { url: tab.url, title: tab.title || "", text: "" };
-      if (!tab.discarded && tab.status === "complete") {
-        try {
-          const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readPage });
-          page = { ...result, text: result.text.slice(0, PAGE_CHARS) };
-        } catch (err) {
-          console.warn("讀不到分頁", tab.url, err);
-        }
-      }
-      pages.push(page);
-    }
-    const total = { received: 0, submitted: 0, excluded: 0, skipped: 0, requests: 0 };
-    for (const chunk of chunks(pages)) {
-      const r = await call("/batch", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ pages: chunk }),
-      });
-      for (const k of ["received", "submitted", "excluded", "skipped"]) total[k] += r[k] || 0;
-      total.requests++;
-    }
+    const total = await postPages(await readTabs(tabs));
     await chrome.action.setBadgeBackgroundColor({ color: "#2e7d32" });
     await chrome.action.setBadgeText({ text: String(total.received) });
     return total;
@@ -270,6 +396,41 @@ async function sendBatch() {
   } finally {
     sending = false;
   }
+}
+
+// readTabs reads job tabs. A tab that is still loading or was unloaded by
+// Chrome is sent with no text, so the summary lists it instead of dropping
+// it.
+async function readTabs(tabs) {
+  const pages = [];
+  for (const tab of tabs) {
+    let page = { url: tab.url, title: tab.title || "", text: "" };
+    if (!tab.discarded && tab.status === "complete") {
+      try {
+        const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readPage });
+        page = { ...result, text: result.text.slice(0, PAGE_CHARS) };
+      } catch (err) {
+        console.warn("讀不到分頁", tab.url, err);
+      }
+    }
+    pages.push(page);
+  }
+  return pages;
+}
+
+// postPages sends pages to POST /batch and adds up the replies.
+async function postPages(pages) {
+  const total = { received: 0, submitted: 0, excluded: 0, skipped: 0, requests: 0 };
+  for (const chunk of chunks(pages)) {
+    const r = await call("/batch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pages: chunk }),
+    });
+    for (const k of ["received", "submitted", "excluded", "skipped"]) total[k] += r[k] || 0;
+    total.requests++;
+  }
+  return total;
 }
 
 function chunks(pages) {
@@ -403,11 +564,13 @@ async function openMorning() {
 
 chrome.runtime.onInstalled.addListener(() => scheduleMorning());
 chrome.runtime.onStartup.addListener(() => scheduleMorning().then(catchUp));
+chrome.runtime.onStartup.addListener(() => resumeRounds());
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.morning) scheduleMorning();
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === MORNING) morningNotice(false).catch((err) => console.error("早上提醒失敗", err));
+  if (alarm.name === ROUNDS) runRound();
 });
 chrome.notifications.onClicked.addListener((id) => {
   if (id === MORNING) openMorning();
