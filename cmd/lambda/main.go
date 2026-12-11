@@ -10,7 +10,8 @@
 // function URL by the 送到雷達 browser extension: POST / judges a page,
 // GET /jobs lists the 104 alert jobs for the extension to open,
 // POST /batch sends the open tabs as one Message Batch, POST /collect
-// keeps the jobs of a 104 list page the radar has not met and returns them,
+// keeps the jobs of a 104 list page the radar has not handled and returns
+// them, POST /collect/done marks collected jobs opened or passed over,
 // POST /applied records an application 104 confirmed, and POST /telegram
 // takes the bot's webhook: a pressed label button under a judgement. The
 // scheduler runs batch every ten minutes to send the summary of each batch
@@ -278,12 +279,13 @@ type urlHandler func(context.Context, events.LambdaFunctionURLRequest) events.La
 // x-radar-server.
 func (h *handler) serve(ctx context.Context, r events.LambdaFunctionURLRequest) events.LambdaFunctionURLResponse {
 	routes := map[string]map[string]urlHandler{
-		"/":         {http.MethodPost: h.clip},
-		"/jobs":     {http.MethodGet: h.jobs},
-		"/batch":    {http.MethodPost: h.batch},
-		"/telegram": {http.MethodPost: h.telegram},
-		"/applied":  {http.MethodPost: h.applied},
-		"/collect":  {http.MethodPost: h.collect},
+		"/":             {http.MethodPost: h.clip},
+		"/jobs":         {http.MethodGet: h.jobs},
+		"/batch":        {http.MethodPost: h.batch},
+		"/telegram":     {http.MethodPost: h.telegram},
+		"/applied":      {http.MethodPost: h.applied},
+		"/collect":      {http.MethodPost: h.collect},
+		"/collect/done": {http.MethodPost: h.collectDone},
 	}
 	path := r.RawPath
 	if path == "" {
@@ -375,6 +377,31 @@ func (h *handler) collect(ctx context.Context, r events.LambdaFunctionURLRequest
 		return reply(http.StatusInternalServerError, "server error")
 	}
 	out, _ := json.Marshal(c)
+	return events.LambdaFunctionURLResponse{StatusCode: http.StatusOK, Body: string(out),
+		Headers: map[string]string{"content-type": "application/json"}}
+}
+
+// collectDone marks the collected jobs the extension opened or passed over.
+func (h *handler) collectDone(ctx context.Context, r events.LambdaFunctionURLRequest) events.LambdaFunctionURLResponse {
+	body, status := requestBody(r, 64<<10)
+	if status != 0 {
+		return reply(status, http.StatusText(status))
+	}
+	var in struct {
+		Codes []string `json:"codes"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
+		return reply(http.StatusBadRequest, "bad json")
+	}
+	n, err := app.DoneCollected(ctx, h.deps, in.Codes)
+	switch {
+	case errors.Is(err, app.ErrBadCollection):
+		return reply(http.StatusBadRequest, err.Error())
+	case err != nil:
+		h.log.Error("collect done", "err", err)
+		return reply(http.StatusInternalServerError, "server error")
+	}
+	out, _ := json.Marshal(map[string]int{"marked": n})
 	return events.LambdaFunctionURLResponse{StatusCode: http.StatusOK, Body: string(out),
 		Headers: map[string]string{"content-type": "application/json"}}
 }

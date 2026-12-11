@@ -44,17 +44,24 @@ type Card struct {
 // Collection says what one list page turned into.
 type Collection struct {
 	Received int `json:"received"` // distinct jobs on the page
-	// Known were met before: in a 配對信, an earlier collection, a
-	// judgement, or an application.
-	Known int         `json:"known"`
-	Jobs  []ListedJob `json:"jobs"` // the new ones, grouped as GET /jobs groups them
+	// Known were handled before: in a 配對信, judged, applied to, or
+	// collected and then opened or passed over (DoneCollected).
+	Known int `json:"known"`
+	// Jobs are the rest, the ones to open, grouped as GET /jobs groups
+	// them: New were met for the first time now, Waiting were collected
+	// before and not yet opened or passed over.
+	New     int         `json:"new"`
+	Waiting int         `json:"waiting"`
+	Jobs    []ListedJob `json:"jobs"`
 }
 
-// CollectList keeps the jobs of a list page that the radar has not met and
-// returns them, judged by the same rules as a 配對信's jobs (place, title,
-// pay), for the extension to offer for opening. A job comes back once: the
-// second collection of the same page returns nothing new. Nothing is sent
-// on Telegram and the digest does not list them.
+// CollectList keeps the jobs of a list page that the radar has not handled
+// and returns them, judged by the same rules as a 配對信's jobs (place,
+// title, pay), for the extension to offer for opening. A collected job is
+// waiting until the extension reports it opened or passed over
+// (DoneCollected): collecting alone uses nothing up, so a popup closed
+// before 開啟 loses nothing and the same page lists the job again. Nothing
+// is sent on Telegram and the digest does not list them.
 func CollectList(ctx context.Context, d Deps, cards []Card) (Collection, error) {
 	var c Collection
 	if len(cards) == 0 || len(cards) > MaxCollectCards {
@@ -72,7 +79,7 @@ func CollectList(ctx context.Context, d Deps, cards []Card) (Collection, error) 
 		}
 	}
 	c.Received = len(fresh)
-	known, err := knownJobs(ctx, d)
+	known, err := handledJobs(ctx, d)
 	if err != nil {
 		return c, err
 	}
@@ -89,6 +96,8 @@ func CollectList(ctx context.Context, d Deps, cards []Card) (Collection, error) 
 			c.Known++
 			continue
 		}
+		// Judged from this card every time, so a waiting job is grouped
+		// as a new one is.
 		rec := d.alertJob(cardJob(k), now, now)
 		group := alertGroup(rec)
 		// Kept as seen, never pending: the digest reads only pending jobs.
@@ -97,9 +106,10 @@ func CollectList(ctx context.Context, d Deps, cards []Card) (Collection, error) 
 		if err != nil {
 			return c, fmt.Errorf("store %s: %w", k.Code, err)
 		}
-		if !isNew {
-			c.Known++
-			continue
+		if isNew {
+			c.New++
+		} else {
+			c.Waiting++
 		}
 		c.Jobs = append(c.Jobs, ListedJob{
 			URL: rec.URL, Title: rec.Title, Company: rec.Board, Location: rec.Location, Salary: rec.Salary,
@@ -113,14 +123,55 @@ func CollectList(ctx context.Context, d Deps, cards []Card) (Collection, error) 
 		}
 		return a.Score > b.Score
 	})
-	d.Log.Info("list collected", "received", c.Received, "known", c.Known, "new", len(c.Jobs))
+	d.Log.Info("list collected", "received", c.Received, "known", c.Known, "new", c.New, "waiting", c.Waiting)
 	return c, nil
 }
 
-// knownJobs is every 104 job code the radar has met by mail, by an earlier
-// collection or by an application. There are a few thousand at most, read
-// whole from source-index; judgements are looked up one by one.
-func knownJobs(ctx context.Context, d Deps) (map[string]bool, error) {
+// DoneCollected marks collected jobs as handled: opened and sent for
+// judging, or passed over when the user opened the others. Only waiting
+// jobs are marked; a code that was never collected changes nothing, so no
+// item is written for it. It returns how many were marked.
+func DoneCollected(ctx context.Context, d Deps, codes []string) (int, error) {
+	if len(codes) == 0 || len(codes) > MaxCollectCards {
+		return 0, fmt.Errorf("%w: %d jobs (1 to %d)", ErrBadCollection, len(codes), MaxCollectCards)
+	}
+	for _, code := range codes {
+		if !jobCode.MatchString(code) {
+			return 0, fmt.Errorf("%w: job code %q", ErrBadCollection, code)
+		}
+	}
+	recs, err := d.Store.JobsSince(ctx, listATS, time.Time{})
+	if err != nil {
+		return 0, fmt.Errorf("collected jobs: %w", err)
+	}
+	waiting := map[string]bool{}
+	for _, r := range recs {
+		if r.State == store.JobSeen {
+			waiting[r.Key] = true
+		}
+	}
+	var keys []string
+	for _, code := range codes {
+		if k := listATS + "#" + code; waiting[k] {
+			keys = append(keys, k)
+			delete(waiting, k) // a code sent twice is marked once
+		}
+	}
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	if err := d.Store.MarkNotified(ctx, keys, d.Now()); err != nil {
+		return 0, err
+	}
+	d.Log.Info("collected jobs done", "asked", len(codes), "marked", len(keys))
+	return len(keys), nil
+}
+
+// handledJobs is every 104 job code the radar has handled: met by mail,
+// applied to, or collected and then opened or passed over. A collected job
+// still waiting is not in it. There are a few thousand at most, read whole
+// from source-index; judgements are looked up one by one.
+func handledJobs(ctx context.Context, d Deps) (map[string]bool, error) {
 	known := map[string]bool{}
 	for _, src := range []string{alertATS, listATS, appliedATS} {
 		recs, err := d.Store.JobsSince(ctx, src, time.Time{})
@@ -128,6 +179,9 @@ func knownJobs(ctx context.Context, d Deps) (map[string]bool, error) {
 			return nil, fmt.Errorf("%s jobs: %w", src, err)
 		}
 		for _, r := range recs {
+			if src == listATS && r.State != store.JobNotified {
+				continue
+			}
 			known[strings.TrimPrefix(r.Key, src+"#")] = true
 		}
 	}

@@ -33,8 +33,8 @@ func TestCollectList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Received != 7 || c.Known != 3 || len(c.Jobs) != 4 {
-		t.Fatalf("received %d, known %d, jobs %+v", c.Received, c.Known, c.Jobs)
+	if c.Received != 7 || c.Known != 3 || c.New != 4 || c.Waiting != 0 || len(c.Jobs) != 4 {
+		t.Fatalf("collection %+v", c)
 	}
 	got := map[string]ListedJob{}
 	for _, j := range c.Jobs {
@@ -68,11 +68,34 @@ func TestCollectList(t *testing.T) {
 		t.Errorf("collected %+v", recs)
 	}
 
-	// The same page again, a day later: nothing new.
+	// The popup closed before 開啟: the same page a day later lists the
+	// four again, as waiting, in the same groups.
 	clk.t = clk.t.Add(24 * time.Hour)
 	again, err := CollectList(ctx, d, cards)
-	if err != nil || again.Received != 7 || again.Known != 7 || len(again.Jobs) != 0 {
+	if err != nil || again.Received != 7 || again.Known != 3 || again.New != 0 || again.Waiting != 4 || len(again.Jobs) != 4 {
 		t.Fatalf("again %+v, %v", again, err)
+	}
+	for i, j := range again.Jobs {
+		if j.URL != c.Jobs[i].URL || j.Group != c.Jobs[i].Group {
+			t.Errorf("job %d: %+v, first time %+v", i, j, c.Jobs[i])
+		}
+	}
+
+	// Two were opened, one passed over; a code never collected and a
+	// repeat change nothing.
+	n, err := DoneCollected(ctx, d, []string{"9bbb1", "9bbb3", "9bbb4", "9bbb1", "9ccc9", "9aaa1"})
+	if err != nil || n != 3 {
+		t.Fatalf("done = %d, %v", n, err)
+	}
+	if recs, _ := st.JobsSince(ctx, listATS, time.Time{}); len(recs) != 4 {
+		t.Errorf("collected %+v", recs)
+	}
+	third, err := CollectList(ctx, d, cards)
+	if err != nil || third.Known != 6 || third.Waiting != 1 || len(third.Jobs) != 1 || third.Jobs[0].URL != "https://www.104.com.tw/job/9bbb2" {
+		t.Fatalf("third %+v, %v", third, err)
+	}
+	if n, err := DoneCollected(ctx, d, []string{"9bbb1"}); err != nil || n != 0 {
+		t.Errorf("done again = %d, %v", n, err)
 	}
 }
 
@@ -81,6 +104,11 @@ func TestCollectListRefuses(t *testing.T) {
 	many := make([]Card, MaxCollectCards+1)
 	for i := range many {
 		many[i] = Card{Code: "9aaa1"}
+	}
+	for name, codes := range map[string][]string{"none": nil, "bad code": {"9aaa1", "9AAA1"}} {
+		if _, err := DoneCollected(context.Background(), d, codes); !errors.Is(err, ErrBadCollection) {
+			t.Errorf("done, %s: err = %v", name, err)
+		}
 	}
 	for name, cards := range map[string][]Card{
 		"none":     nil,
