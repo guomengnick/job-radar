@@ -28,7 +28,11 @@
   <hr>
   <h2>收這頁的職缺（104 清單）</h2>
   <button id="collect">收這頁的職缺</button>
-  <p class="hint" id="collect-status">在配對信「更多」的完整清單或 104 搜尋結果，先捲到最底再按。沒看過的會列在下面，可以直接開啟。</p>
+  <p class="hint" id="collect-status">在配對信「更多」的完整清單或 104 搜尋結果，先捲到最底再按。還沒處理的會列在下面，開啟時每輪 25 個、間隔 5 分鐘，自動送評分。</p>
+  <div id="rounds" hidden>
+    <p class="hint" id="rounds-status"></p>
+    <button id="rounds-stop">停止分輪開啟</button>
+  </div>
   <hr>
   <h2 id="open-title">開啟 104 配對信的職缺</h2>
   <label>從 <input type="date" id="day"> 起第一次出現的</label>
