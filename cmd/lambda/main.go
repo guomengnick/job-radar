@@ -9,9 +9,10 @@
 // ingest is invoked by S3 when SES stores a message, and clip through its
 // function URL by the 送到雷達 browser extension: POST / judges a page,
 // GET /jobs lists the 104 alert jobs for the extension to open,
-// POST /batch sends the open tabs as one Message Batch, POST /applied
-// records an application 104 confirmed, and POST /telegram takes the bot's
-// webhook: a pressed label button under a judgement. The
+// POST /batch sends the open tabs as one Message Batch, POST /collect
+// keeps the jobs of a 104 list page the radar has not met and returns them,
+// POST /applied records an application 104 confirmed, and POST /telegram
+// takes the bot's webhook: a pressed label button under a judgement. The
 // scheduler runs batch every ten minutes to send the summary of each batch
 // that has ended:
 //
@@ -259,9 +260,12 @@ func urlRequest(raw json.RawMessage) (events.LambdaFunctionURLRequest, bool) {
 
 // A page's text is tens of KB at most. A batch of pages must stay under the
 // function URL's 6 MB request limit; the extension sends at most 5 MB.
+// A list page's cards (at most app.MaxCollectCards, 500 characters each)
+// stay under 2 MB.
 const (
-	maxClipBytes  = 256 << 10
-	maxBatchBytes = 5 << 20
+	maxClipBytes    = 256 << 10
+	maxBatchBytes   = 5 << 20
+	maxCollectBytes = 2 << 20
 )
 
 type urlHandler func(context.Context, events.LambdaFunctionURLRequest) events.LambdaFunctionURLResponse
@@ -279,6 +283,7 @@ func (h *handler) serve(ctx context.Context, r events.LambdaFunctionURLRequest) 
 		"/batch":    {http.MethodPost: h.batch},
 		"/telegram": {http.MethodPost: h.telegram},
 		"/applied":  {http.MethodPost: h.applied},
+		"/collect":  {http.MethodPost: h.collect},
 	}
 	path := r.RawPath
 	if path == "" {
@@ -345,6 +350,31 @@ func (h *handler) applied(ctx context.Context, r events.LambdaFunctionURLRequest
 		return reply(http.StatusInternalServerError, "server error")
 	}
 	out, _ := json.Marshal(map[string]bool{"recorded": first})
+	return events.LambdaFunctionURLResponse{StatusCode: http.StatusOK, Body: string(out),
+		Headers: map[string]string{"content-type": "application/json"}}
+}
+
+// collect keeps the new jobs of the list page the extension read.
+func (h *handler) collect(ctx context.Context, r events.LambdaFunctionURLRequest) events.LambdaFunctionURLResponse {
+	body, status := requestBody(r, maxCollectBytes)
+	if status != 0 {
+		return reply(status, http.StatusText(status))
+	}
+	var in struct {
+		Cards []app.Card `json:"cards"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
+		return reply(http.StatusBadRequest, "bad json")
+	}
+	c, err := app.CollectList(ctx, h.deps, in.Cards)
+	switch {
+	case errors.Is(err, app.ErrBadCollection):
+		return reply(http.StatusBadRequest, err.Error())
+	case err != nil:
+		h.log.Error("collect list", "err", err)
+		return reply(http.StatusInternalServerError, "server error")
+	}
+	out, _ := json.Marshal(c)
 	return events.LambdaFunctionURLResponse{StatusCode: http.StatusOK, Body: string(out),
 		Headers: map[string]string{"content-type": "application/json"}}
 }
