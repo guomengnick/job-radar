@@ -1,8 +1,10 @@
 // The popup only asks; background.js does the work, since the popup closes
 // when the new window opens.
 
+// listLabel names a group when the jobs come from a collected list page,
+// which the digest never lists.
 const GROUPS = [
-  { id: "digest", label: "日報有列的（遠端、台中）" },
+  { id: "digest", label: "日報有列的（遠端、台中）", listLabel: "遠端、台中，符合規則" },
   { id: "linkedin", label: "LinkedIn 日報有列的" },
   { id: "elsewhere", label: "台中以外、非遠端" },
   { id: "excluded", label: "被規則排除的（職稱、薪資）" },
@@ -15,6 +17,7 @@ const groups = document.getElementById("groups");
 const openButton = document.getElementById("open");
 const status = document.getElementById("status");
 let jobs = [];
+let fromList = false; // the jobs came from 收這頁的職缺, not the 配對信
 
 function isoDay(d) {
   const pad = (n) => String(n).padStart(2, "0");
@@ -46,11 +49,13 @@ function render() {
     const box = document.createElement("input");
     box.type = "checkbox";
     box.id = "g-" + g.id;
-    box.checked = count > 0;
+    // From a list page only the jobs that passed are ticked: a first
+    // collection can leave hundreds outside Taichung or excluded.
+    box.checked = count > 0 && (!fromList || g.id === "digest");
     box.disabled = count === 0;
     box.addEventListener("change", updateButton);
     const name = document.createElement("div");
-    name.textContent = g.label;
+    name.textContent = (fromList && g.listLabel) || g.label;
     const n = document.createElement("span");
     n.textContent = String(count);
     row.append(box, name, n);
@@ -61,6 +66,8 @@ function render() {
 
 async function load() {
   jobs = [];
+  fromList = false;
+  document.getElementById("open-title").textContent = "開啟 104 配對信的職缺";
   render();
   say("讀取中…");
   // Midnight on the chosen day in this computer's time zone.
@@ -96,6 +103,32 @@ batchButton.addEventListener("click", async () => {
     return;
   }
   batchStatus.textContent = `收到 ${r.received} 頁：送 AI 評分 ${r.submitted}｜規則排除 ${r.excluded}｜略過 ${r.skipped}。分頁可以關了，總表會傳到 Telegram。`;
+});
+
+const collectButton = document.getElementById("collect");
+const collectStatus = document.getElementById("collect-status");
+
+collectButton.addEventListener("click", async () => {
+  collectButton.disabled = true;
+  collectStatus.className = "hint";
+  collectStatus.textContent = "讀取這一頁並比對中…";
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const r = await chrome.runtime.sendMessage({ type: "collect", tabId: tab.id });
+  collectButton.disabled = false;
+  if (!r || r.error) {
+    collectStatus.className = "hint error";
+    collectStatus.textContent = "失敗：" + (r ? r.error : "沒有回應");
+    return;
+  }
+  const fresh = r.jobs || [];
+  collectStatus.textContent = `這頁 ${r.received} 個：看過的 ${r.known}，新的 ${fresh.length}。` +
+    (fresh.length ? "新的列在下面，開啟後再按「批次送到雷達」評分。" : "");
+  // The list below now shows this page's new jobs instead of the 配對信's.
+  jobs = fresh;
+  fromList = true;
+  document.getElementById("open-title").textContent = "開啟這頁新的職缺";
+  render();
+  say("");
 });
 
 document.getElementById("clip").addEventListener("click", async () => {

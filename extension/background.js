@@ -11,6 +11,9 @@
 //   /batch); the model judges them as one batch and the summary arrives on
 //   Telegram.
 //
+// - collect: read the job cards of the 104 list page the user has open (a
+//   配對信's 更多 list or a search result) and post them (POST /collect);
+//   the reply holds the ones the radar has not met, for the popup to open.
 // - applied: done.js saw 104's 應徵成功 page; the application is recorded
 //   (POST /applied) for the weekly report.
 // - morning: at the time set on the options page (09:00 by default) a
@@ -78,6 +81,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       openJobs(msg.urls).catch((err) => console.error("開啟職缺失敗", err));
       sendResponse({ ok: true });
       return false;
+    case "collect":
+      collectTab(msg.tabId).then(sendResponse, (err) => sendResponse({ error: err.message }));
+      return true;
     case "batch":
       sendBatch().then(sendResponse, (err) => sendResponse({ error: err.message }));
       return true;
@@ -126,6 +132,58 @@ async function clipTab(tabId) {
     console.error("送到雷達失敗", err);
     await badge(tabId, "✗", "#c62828");
   }
+}
+
+// A 104 page with a list of jobs: any page on a 104 host but a job's own
+// page, whose "similar jobs" links are not a list the user chose.
+const LIST_PAGE = /^https:\/\/(?:www|pda)\.104\.com\.tw\/(?!job\/)/;
+
+// collectTab reads the job cards of the open list page and sends them. Only
+// what the page has loaded is read: the user scrolls to the end first.
+async function collectTab(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!LIST_PAGE.test(tab.url || "")) throw new Error("請在 104 的配對清單（信裡的「更多」）或搜尋結果頁按");
+  const [{ result: cards }] = await chrome.scripting.executeScript({ target: { tabId }, func: readCards });
+  if (cards.length === 0) throw new Error("這頁沒有找到職缺連結");
+  return call("/collect", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ cards }),
+  });
+}
+
+// Runs inside the page; self-contained, as readPage. Each job is a link to
+// /job/<code>; its card is the largest element around the link that holds
+// no other job's link. The layout of the list is not assumed beyond that:
+// the server reads the place and pay out of the card's text.
+function readCards() {
+  const code = (a) => (a.href.match(/^https:\/\/[a-z]+\.104\.com\.tw\/job\/([0-9a-z]+)(?:[?#]|$)/) || [])[1];
+  const firstLine = (a) => (a.innerText.trim().split("\n")[0] || "").trim();
+  const codesIn = (el) => new Set([...el.querySelectorAll("a[href]")].map(code).filter(Boolean));
+  const byCode = new Map();
+  for (const a of document.querySelectorAll("a[href]")) {
+    const c = code(a);
+    if (!c) continue;
+    // The first link with text names the job; a logo link has none.
+    const seen = byCode.get(c);
+    if (seen) {
+      if (!seen.title) seen.title = firstLine(a).slice(0, 200);
+      continue;
+    }
+    let card = a;
+    while (card.parentElement && card.parentElement !== document.body && codesIn(card.parentElement).size === 1) {
+      card = card.parentElement;
+    }
+    const company = card.querySelector('a[href*="104.com.tw/company/"]');
+    byCode.set(c, {
+      code: c,
+      title: firstLine(a).slice(0, 200),
+      company: company ? company.innerText.trim().slice(0, 120) : "",
+      text: card.innerText.replace(/\n{2,}/g, "\n").slice(0, 500),
+    });
+    if (byCode.size >= 1000) break;
+  }
+  return [...byCode.values()];
 }
 
 // reportApplied tells the radar about an application 104 confirmed.
