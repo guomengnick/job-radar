@@ -95,6 +95,7 @@ LinkedIn 職缺配對通知 ─► Gmail 篩選器轉寄 ─┘（連結裡的�
         POST /       這一頁 ─► Claude ─► Telegram 評分；jobs 存 assess#；S3 存 jd/
         GET  /jobs   某天起的 104 職缺，讓擴充功能一次開啟
         POST /batch  開著的 104、LinkedIn 分頁 ─► Claude Message Batch（半價）─► 由 batch-check 收尾
+        POST /collect  104 清單頁（配對信「更多」、搜尋結果）─► 沒見過的存 104-list#，回給擴充功能開啟（不進日報）
         POST /applied  104「應徵成功」頁 ─► jobs 存 104-applied#（評分、總表、日報據此標 ⛔／⚠️）
         POST /telegram  Telegram 按鈕（評分下面的標記）─► jobs 存使用者的標記
   Telegram「帶入應徵」連結 ─► 104 應徵視窗 ─► 擴充功能選好履歷、寫好推薦信（送出由人按）

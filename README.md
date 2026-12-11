@@ -42,6 +42,7 @@ Chrome extension ─► Lambda function URL (shared secret) ─► clip
                       POST /       one page   ─► Claude ─► Telegram
                       GET  /jobs   104 jobs to open in tabs
                       POST /batch  open tabs  ─► Claude Message Batch
+                      POST /collect a 104 list page ─► the jobs not met yet
 
 CloudWatch logs, EMF metrics, alarms ─► SNS ─► email + Telegram
 Secrets and the personal profile: SSM Parameter Store
