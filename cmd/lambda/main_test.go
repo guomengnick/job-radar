@@ -121,6 +121,11 @@ func TestServeGate(t *testing.T) {
 		{"GET applied", req("/applied GET", "right-secret", "", false), http.StatusMethodNotAllowed},
 		{"applied without secret", req("/applied POST", "", `{"code":"9bbb1"}`, false), http.StatusUnauthorized},
 		{"applied not JSON", req("/applied POST", "right-secret", `{`, false), http.StatusBadRequest},
+		{"GET collect", req("/collect GET", "right-secret", "", false), http.StatusMethodNotAllowed},
+		{"collect without secret", req("/collect POST", "", `{"cards":[{"code":"9bbb1"}]}`, false), http.StatusUnauthorized},
+		{"collect too large", req("/collect POST", "right-secret", strings.Repeat("x", maxCollectBytes+1), false), http.StatusRequestEntityTooLarge},
+		{"collect not JSON", req("/collect POST", "right-secret", `{`, false), http.StatusBadRequest},
+		{"collect with no cards", req("/collect POST", "right-secret", `{"cards":[]}`, false), http.StatusBadRequest},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
